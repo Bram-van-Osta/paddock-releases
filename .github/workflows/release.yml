@@ -1,0 +1,272 @@
+# Builds the Mac's app and the iPhone's from the source, which is private: the first is signed,
+# notarized and published here, the second is sent to TestFlight. The repository of the source asks
+# for it (`repository_dispatch`) with a tag, a commit and the number of the build, and waits for the
+# end of the run, which it finds by the `id` in the title.
+#
+# Everyone reads the logs of this repository. So each step that touches the source starts with
+# `exec 3>&1 >> "$RUNNER_TEMP/release.log" 2>&1`: what it prints goes to a file, and only what is
+# written to `>&3` shows. The file of a run that fails is kept a week, encrypted.
+#
+# The secrets are those of the environment `release`, which only the branch `main` reaches: neither
+# a pull request nor another branch reads them. Each is given to the steps that use it, and none to
+# a step that installs or compiles. What handles them is written in this file and not in a script
+# beside it: the token by which the source asks for a run may write here, but not change a workflow.
+#
+# What the request says reaches a command as a variable, never as an expression in a `run`.
+name: Release
+run-name: ${{ github.event.action }} ${{ github.event.client_payload.tag }} (${{ github.event.client_payload.id }})
+
+on:
+  repository_dispatch:
+    types: [mac, iphone]
+
+permissions: {}
+
+defaults:
+  run:
+    # Named, bash stops on a failure inside a pipe too.
+    shell: bash
+
+env:
+  TAG: ${{ github.event.client_payload.tag }}
+  COMMIT: ${{ github.event.client_payload.commit }}
+
+jobs:
+  mac:
+    if: github.event.action == 'mac'
+    runs-on: macos-26
+    environment: release
+    timeout-minutes: 90
+    permissions:
+      # The tag and the release, in this repository.
+      contents: write
+    # One at a time, each waiting its turn: by default a third would cancel the second.
+    concurrency:
+      group: mac
+      queue: max
+    env:
+      PADDOCK_RELEASE_REPOSITORY: ${{ github.repository }}
+      PADDOCK_UPDATE_PUBLIC_KEY: ${{ vars.PADDOCK_UPDATE_PUBLIC_KEY }}
+    steps:
+      # Said in the first seconds rather than after the build. This step learns whether each is set,
+      # never its value. The password of the update key is left out: a key may have none.
+      - name: Check that the settings are there
+        env:
+          PADDOCK_SOURCE_KEY: ${{ secrets.PADDOCK_SOURCE_KEY != '' }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER != '' }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY != '' }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 != '' }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          PADDOCK_UPDATE_PUBLIC_KEY: ${{ vars.PADDOCK_UPDATE_PUBLIC_KEY != '' }}
+        run: |
+          missing=0
+          for name in PADDOCK_SOURCE_KEY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8 TAURI_SIGNING_PRIVATE_KEY PADDOCK_UPDATE_PUBLIC_KEY; do
+            if [ "${!name}" != true ]; then echo "$name is not set in the environment release"; missing=1; fi
+          done
+          exit "$missing"
+      # The key reads the source and nothing else; it is deleted before anything of the source runs.
+      # The commit must be on the source's `main`: no branch is built here, whoever asks.
+      - &source
+        name: Take the source
+        env:
+          PADDOCK_SOURCE_KEY: ${{ secrets.PADDOCK_SOURCE_KEY }}
+        run: |
+          exec 3>&1 >> "$RUNNER_TEMP/release.log" 2>&1
+          if ! [[ $COMMIT =~ ^[0-9a-f]{40}$ && $TAG =~ ^(v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)?$ ]]; then
+            echo "the request names no commit, or a tag that is not a version's" >&3
+            exit 1
+          fi
+          key="$RUNNER_TEMP/source.key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$PADDOCK_SOURCE_KEY" > "$key")
+          # As GitHub's page "GitHub's SSH key fingerprints" gives it.
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git clone --filter=blob:none --no-checkout --single-branch --branch main --no-tags \
+            "git@github.com:$GITHUB_REPOSITORY_OWNER/Paddock.git" source
+          if ! git -C source merge-base --is-ancestor "$COMMIT" HEAD; then
+            echo "the commit is not on main of the source" >&3
+            exit 1
+          fi
+          git -C source checkout --detach "$COMMIT"
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: source/.node-version
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: source/package.json
+      - name: Install the dependencies
+        working-directory: source
+        run: |
+          exec >> "$RUNNER_TEMP/release.log" 2>&1
+          pnpm install --frozen-lockfile
+      # The image holds rustup, by Homebrew, which puts it on the PATH of a login shell alone. It
+      # installs the version `rust-toolchain.toml` pins, which `cargo` then reads.
+      - name: Set up Rust
+        working-directory: source/apps/desktop
+        run: |
+          exec >> "$RUNNER_TEMP/release.log" 2>&1
+          rustup=$(brew --prefix rustup)/bin
+          echo "$rustup" >> "$GITHUB_PATH"
+          "$rustup/rustup" toolchain install
+      - name: Build the release scripts
+        working-directory: source/apps/desktop
+        run: |
+          exec >> "$RUNNER_TEMP/release.log" 2>&1
+          pnpm release:scripts
+      # A wrong password is said now, not once the app is notarized. From here on, a step that holds
+      # a secret runs `node` itself: `pnpm` and the build of the scripts need none.
+      - name: Try the key of the updates
+        working-directory: source/apps/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          exec >> "$RUNNER_TEMP/release.log" 2>&1
+          node scripts/release/main.ts update-key
+      # Everything compiled, with no secret.
+      - name: Compile the app
+        working-directory: source
+        run: |
+          exec >> "$RUNNER_TEMP/release.log" 2>&1
+          pnpm release:desktop --compile
+      # As GitHub's page "Installing an Apple certificate on macOS runners for Xcode development"
+      # does: `codesign` finds the identity in this keychain, for the bundled executables, which
+      # the scripts sign, then for the app, which Tauri signs. The certificate is given to this
+      # step alone: Tauri would make a keychain of its own from APPLE_CERTIFICATE.
+      - name: Import the certificate in a keychain of its own
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          exec >> "$RUNNER_TEMP/release.log" 2>&1
+          umask 077
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          password=$(openssl rand -hex 32)
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain"
+      - &apple-key
+        name: Write the key of Apple
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          umask 077
+          printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$RUNNER_TEMP/apple.p8"
+      # What is compiled signed and put in the app, the app signed, notarized, stapled and verified,
+      # and its update archive signed.
+      - name: Sign and notarize the app
+        working-directory: source/apps/desktop
+        env:
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          exec >> "$RUNNER_TEMP/release.log" 2>&1
+          APPLE_API_KEY_PATH="$RUNNER_TEMP/apple.p8" node scripts/release/main.ts desktop --sign
+      # The app verified again, then the tag made here, and the files sent: the app, the interface
+      # with the list of its files, then the update and its feed last.
+      - name: Publish the app
+        working-directory: source/apps/desktop
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          exec >> "$RUNNER_TEMP/release.log" 2>&1
+          node scripts/release/main.ts publish --tag "$TAG" --create-tag
+      - name: Delete the keychain and the keys
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/source.key" "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/apple.p8"
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          if [ -e "$keychain" ]; then security delete-keychain "$keychain"; fi
+      # A job past its time limit is a cancelled one.
+      - &encrypt
+        name: Encrypt the log
+        if: failure() || cancelled()
+        env:
+          PADDOCK_LOG_PASSWORD: ${{ secrets.PADDOCK_LOG_PASSWORD }}
+        run: |
+          if [ ! -e "$RUNNER_TEMP/release.log" ]; then exit 0; fi
+          if [ -z "$PADDOCK_LOG_PASSWORD" ]; then echo "PADDOCK_LOG_PASSWORD is not set: the log is lost"; exit 0; fi
+          openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -salt -pass env:PADDOCK_LOG_PASSWORD \
+            -in "$RUNNER_TEMP/release.log" -out "$RUNNER_TEMP/release.log.enc"
+      - &keep
+        name: Keep the encrypted log
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: log
+          path: ${{ runner.temp }}/release.log.enc
+          if-no-files-found: ignore
+          retention-days: 7
+
+  iphone:
+    if: github.event.action == 'iphone'
+    # Apple refuses a build of an older SDK than iOS 27 from April 2027.
+    runs-on: xcode-27
+    environment: release
+    timeout-minutes: 45
+    concurrency:
+      group: iphone
+      queue: max
+    env:
+      # Higher at each request: Apple refuses a build whose number it has.
+      BUILD: ${{ github.event.client_payload.build }}
+      PADDOCK_IOS_BUNDLE_ID: ${{ vars.PADDOCK_IOS_BUNDLE_ID }}
+      PADDOCK_APPLE_TEAM: ${{ vars.PADDOCK_APPLE_TEAM }}
+      # The server whose passkey the app signs in by, when there is one. Nothing protects it but
+      # the log: GitHub prints a variable there, and hides a secret.
+      PADDOCK_SERVER_DOMAIN: ${{ secrets.PADDOCK_SERVER_DOMAIN }}
+    steps:
+      - name: Check that the settings are there
+        env:
+          PADDOCK_SOURCE_KEY: ${{ secrets.PADDOCK_SOURCE_KEY != '' }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER != '' }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY != '' }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 != '' }}
+          PADDOCK_IOS_BUNDLE_ID: ${{ vars.PADDOCK_IOS_BUNDLE_ID != '' }}
+          PADDOCK_APPLE_TEAM: ${{ vars.PADDOCK_APPLE_TEAM != '' }}
+        run: |
+          missing=0
+          for name in PADDOCK_SOURCE_KEY APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8 PADDOCK_IOS_BUNDLE_ID PADDOCK_APPLE_TEAM; do
+            if [ "${!name}" != true ]; then echo "$name is not set in the environment release"; missing=1; fi
+          done
+          if ! [[ $BUILD =~ ^[0-9]+$ ]]; then echo "the request gives no number for the build"; missing=1; fi
+          exit "$missing"
+      - *source
+      - name: Write the project
+        working-directory: source
+        run: |
+          exec >> "$RUNNER_TEMP/release.log" 2>&1
+          xcodebuild -version
+          command -v xcodegen > /dev/null || brew install --quiet xcodegen
+          apps/ios/Paddock/deliver.sh settings
+      - name: Archive the app, with no secret
+        working-directory: source
+        run: |
+          exec >> "$RUNNER_TEMP/release.log" 2>&1
+          PADDOCK_TAG="$TAG" PADDOCK_BUILD="$BUILD" apps/ios/Paddock/deliver.sh archive
+      - *apple-key
+      - name: Have Apple sign the app and send it to TestFlight
+        working-directory: source
+        env:
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          exec >> "$RUNNER_TEMP/release.log" 2>&1
+          APPLE_API_KEY_PATH="$RUNNER_TEMP/apple.p8" apps/ios/Paddock/deliver.sh send
+      - name: Delete the keys
+        if: always()
+        run: rm -f "$RUNNER_TEMP/source.key" "$RUNNER_TEMP/apple.p8"
+      - *encrypt
+      - *keep
